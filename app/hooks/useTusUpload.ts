@@ -16,10 +16,48 @@ interface UseTusUploadReturn {
 	clearFinished: () => void;
 }
 
-type UploadMap = Record<string, tus.Upload>;
+interface UploadEntry {
+	upload: tus.Upload;
+	hasRetriedFreshUpload: boolean;
+}
+
+type UploadMap = Record<string, UploadEntry>;
 
 const createUploadId = (): string => {
 	return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+};
+
+const isDetailedTusError = (
+	error: Error | tus.DetailedError,
+): error is tus.DetailedError => {
+	return 'originalRequest' in error;
+};
+
+const isResumeHeadFailure = (error: Error | tus.DetailedError): boolean => {
+	if (!isDetailedTusError(error)) {
+		return false;
+	}
+
+	return (
+		error.originalRequest.getMethod() === 'HEAD' &&
+		error.message.includes('failed to resume upload')
+	);
+};
+
+const removeStoredUpload = (urlStorageKey?: string): void => {
+	if (!urlStorageKey || typeof window === 'undefined') {
+		return;
+	}
+
+	window.localStorage.removeItem(urlStorageKey);
+};
+
+const getErrorMessage = (error: Error | tus.DetailedError): string => {
+	if (isResumeHeadFailure(error)) {
+		return 'No se pudo reanudar la carga anterior. Verifica que el servidor permita HEAD y CORS para TUS.';
+	}
+
+	return error.message;
 };
 
 export const useTusUpload = (): UseTusUploadReturn => {
@@ -58,7 +96,7 @@ export const useTusUpload = (): UseTusUploadReturn => {
 
 			const token = process.env.NEXT_PUBLIC_API_TOKEN;
 
-			const upload = new tus.Upload(file, {
+			const baseOptions: tus.UploadOptions = {
 				endpoint,
 				retryDelays: [0, 1000, 3000, 5000],
 				metadata: {
@@ -79,15 +117,6 @@ export const useTusUpload = (): UseTusUploadReturn => {
 						req.getURL(),
 					);
 				},
-				onError: error => {
-					console.error('Error en subida:', error);
-
-					updateUpload(id, item => ({
-						...item,
-						status: 'error',
-						errorMessage: error.message,
-					}));
-				},
 				onProgress: (bytesUploaded, bytesTotal) => {
 					const progress = Math.floor(
 						(bytesUploaded / bytesTotal) * 100,
@@ -99,42 +128,147 @@ export const useTusUpload = (): UseTusUploadReturn => {
 						bytesUploaded,
 						bytesTotal,
 						status: 'uploading',
+						errorMessage: undefined,
 					}));
 				},
-				onSuccess: () => {
-					updateUpload(id, item => ({
-						...item,
-						progress: 100,
-						bytesUploaded: file.size,
-						bytesTotal: file.size,
-						status: 'success',
-						uploadUrl: upload.url ?? undefined,
-					}));
-				},
-			});
+			};
 
-			uploadsRef.current[id] = upload;
+			const startFreshUpload = (): void => {
+				const freshUpload = new tus.Upload(file, {
+					...baseOptions,
+					storeFingerprintForResuming: false,
+					onError: error => {
+						console.error('Error en subida:', error);
 
-			upload
+						updateUpload(id, item => ({
+							...item,
+							status: 'error',
+							errorMessage: getErrorMessage(error),
+						}));
+					},
+					onSuccess: () => {
+						updateUpload(id, item => ({
+							...item,
+							progress: 100,
+							bytesUploaded: file.size,
+							bytesTotal: file.size,
+							status: 'success',
+							uploadUrl: freshUpload.url ?? undefined,
+							errorMessage: undefined,
+						}));
+					},
+				});
+
+				uploadsRef.current[id] = {
+					upload: freshUpload,
+					hasRetriedFreshUpload: true,
+				};
+
+				updateUpload(id, item => ({
+					...item,
+					progress: 0,
+					bytesUploaded: 0,
+					bytesTotal: file.size,
+					status: 'uploading',
+					errorMessage: undefined,
+					uploadUrl: undefined,
+				}));
+
+				freshUpload.start();
+			};
+
+			const createResumableUpload = (
+				previousUpload?: tus.PreviousUpload,
+			): tus.Upload => {
+				return new tus.Upload(file, {
+					...baseOptions,
+					onError: error => {
+						console.error('Error en subida:', error);
+
+						const uploadEntry = uploadsRef.current[id];
+
+						if (
+							previousUpload &&
+							isResumeHeadFailure(error) &&
+							uploadEntry &&
+							!uploadEntry.hasRetriedFreshUpload
+						) {
+							removeStoredUpload(previousUpload.urlStorageKey);
+							startFreshUpload();
+							return;
+						}
+
+						updateUpload(id, item => ({
+							...item,
+							status: 'error',
+							errorMessage: getErrorMessage(error),
+						}));
+					},
+					onSuccess: () => {
+						const activeUpload = uploadsRef.current[id]?.upload;
+
+						updateUpload(id, item => ({
+							...item,
+							progress: 100,
+							bytesUploaded: file.size,
+							bytesTotal: file.size,
+							status: 'success',
+							uploadUrl: activeUpload?.url ?? undefined,
+							errorMessage: undefined,
+						}));
+					},
+				});
+			};
+
+			const startResumableUpload = (
+				upload: tus.Upload,
+				previousUpload?: tus.PreviousUpload,
+			): void => {
+				if (previousUpload) {
+					upload.resumeFromPreviousUpload(previousUpload);
+				}
+
+				updateUpload(id, item => ({
+					...item,
+					status: 'uploading',
+					errorMessage: undefined,
+				}));
+
+				upload.start();
+			};
+
+			const resumableUpload = createResumableUpload();
+
+			uploadsRef.current[id] = {
+				upload: resumableUpload,
+				hasRetriedFreshUpload: false,
+			};
+
+			resumableUpload
 				.findPreviousUploads()
 				.then(previousUploads => {
-					if (previousUploads.length > 0) {
-						upload.resumeFromPreviousUpload(previousUploads[0]);
+					const previousUpload = previousUploads[0];
+
+					if (!previousUpload) {
+						startResumableUpload(resumableUpload);
+						return;
 					}
 
-					updateUpload(id, item => ({
-						...item,
-						status: 'uploading',
-					}));
+					const resumedUpload = createResumableUpload(previousUpload);
 
-					upload.start();
+					uploadsRef.current[id] = {
+						upload: resumedUpload,
+						hasRetriedFreshUpload: false,
+					};
+
+					startResumableUpload(resumedUpload, previousUpload);
 				})
 				.catch((error: unknown) => {
 					console.error(
 						'No se pudieron buscar subidas previas:',
 						error,
 					);
-					upload.start();
+					startResumableUpload(resumableUpload);
 				});
 		},
 		[updateUpload],
@@ -142,7 +276,7 @@ export const useTusUpload = (): UseTusUploadReturn => {
 
 	const abortUpload = useCallback(
 		(id: string) => {
-			const upload = uploadsRef.current[id];
+			const upload = uploadsRef.current[id]?.upload;
 
 			if (!upload) return;
 
