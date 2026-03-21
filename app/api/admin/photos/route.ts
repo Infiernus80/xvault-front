@@ -8,6 +8,7 @@ interface PhotoItem {
 	url: string;
 	size: number;
 	updatedAt: string;
+	type: 'image' | 'video' | 'pdf' | 'other';
 }
 
 interface GalleryDiagnostics {
@@ -15,8 +16,10 @@ interface GalleryDiagnostics {
 	nonJsonCandidates: number;
 	jsonPairsFound: number;
 	metadataParsed: number;
-	imageCandidates: number;
+	mediaCandidates: number;
 	imageByBinarySignature: number;
+	resolvedByStoragePath: number;
+	fallbackIncludedPairs: number;
 }
 
 interface TusMetadata {
@@ -32,6 +35,16 @@ interface TusInfoLike {
 	Metadata?: TusMetadata;
 	metadata?: TusMetadata;
 	MetaData?: TusMetadata;
+	Storage?: {
+		Path?: string;
+		path?: string;
+	};
+	storage?: {
+		Path?: string;
+		path?: string;
+	};
+	StoragePath?: string;
+	storagePath?: string;
 	Upload?: {
 		MetaData?: TusMetadata;
 		metadata?: TusMetadata;
@@ -131,16 +144,10 @@ const isLikelyImageBySignature = (buffer: Buffer): boolean => {
 	}
 
 	if (
-		startsWithBytes(buffer, [
-			0x89,
-			0x50,
-			0x4e,
-			0x47,
-			0x0d,
-			0x0a,
-			0x1a,
-			0x0a,
-		])
+		startsWithBytes(
+			buffer,
+			[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+		)
 	) {
 		return true;
 	}
@@ -213,6 +220,62 @@ const parseJsonFile = async (filePath: string): Promise<TusInfoLike | null> => {
 	}
 };
 
+const fileExists = async (filePath: string): Promise<boolean> => {
+	try {
+		const fileInfo = await stat(filePath);
+		return fileInfo.isFile();
+	} catch {
+		return false;
+	}
+};
+
+const getStoragePathFromPayload = (
+	payload: TusInfoLike | null,
+): string | null => {
+	if (!payload) {
+		return null;
+	}
+
+	return (
+		payload.Storage?.Path ??
+		payload.Storage?.path ??
+		payload.storage?.Path ??
+		payload.storage?.path ??
+		payload.StoragePath ??
+		payload.storagePath ??
+		null
+	);
+};
+
+const resolveContentPath = async (
+	payload: TusInfoLike | null,
+	absoluteUploadsDir: string,
+	fallbackPath: string,
+): Promise<{ contentPath: string; usedStoragePath: boolean }> => {
+	const rawStoragePath = getStoragePathFromPayload(payload);
+
+	if (!rawStoragePath) {
+		return { contentPath: fallbackPath, usedStoragePath: false };
+	}
+
+	const decodedStoragePath =
+		maybeDecodeBase64(rawStoragePath) ?? rawStoragePath;
+	const normalizedStoragePath = decodedStoragePath.replace(/\\/g, '/');
+	const candidates = [
+		path.resolve(absoluteUploadsDir, normalizedStoragePath),
+		path.resolve(path.dirname(fallbackPath), normalizedStoragePath),
+		path.resolve(normalizedStoragePath),
+	];
+
+	for (const candidatePath of candidates) {
+		if (await fileExists(candidatePath)) {
+			return { contentPath: candidatePath, usedStoragePath: true };
+		}
+	}
+
+	return { contentPath: fallbackPath, usedStoragePath: false };
+};
+
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const maybeDecodeBase64 = (value?: string): string | undefined => {
@@ -226,12 +289,16 @@ const maybeDecodeBase64 = (value?: string): string | undefined => {
 		return undefined;
 	}
 
-	if (trimmed.length % 4 !== 0 || !BASE64_PATTERN.test(trimmed)) {
+	const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+	const paddingLength = (4 - (normalized.length % 4)) % 4;
+	const padded = normalized + '='.repeat(paddingLength);
+
+	if (!BASE64_PATTERN.test(padded)) {
 		return trimmed;
 	}
 
 	try {
-		const decoded = Buffer.from(trimmed, 'base64').toString('utf8');
+		const decoded = Buffer.from(padded, 'base64').toString('utf8');
 
 		if (!decoded || /\uFFFD/.test(decoded)) {
 			return trimmed;
@@ -376,17 +443,126 @@ const getMetadataFromTusJson = (payload: TusInfoLike | null): TusMetadata => {
 	return normalizeMetadata(discoveredMetadata);
 };
 
-const isImageFromMetadata = (metadata: TusMetadata): boolean => {
+const isSupportedMime = (value?: string): boolean => {
+	if (!value) {
+		return false;
+	}
+
+	const normalized = value.trim().toLowerCase();
+
+	return (
+		normalized.startsWith('image/') ||
+		normalized.startsWith('video/') ||
+		normalized === 'application/pdf'
+	);
+};
+
+const getTypeFromMime = (value?: string): PhotoItem['type'] => {
+	if (!value) {
+		return 'other';
+	}
+
+	const normalized = value.trim().toLowerCase();
+
+	if (normalized.startsWith('image/')) {
+		return 'image';
+	}
+
+	if (normalized.startsWith('video/')) {
+		return 'video';
+	}
+
+	if (normalized === 'application/pdf') {
+		return 'pdf';
+	}
+
+	return 'other';
+};
+
+const getTypeFromExtension = (filename?: string): PhotoItem['type'] => {
+	if (!filename) {
+		return 'other';
+	}
+
+	const ext = path.extname(filename).toLowerCase();
+
+	if (
+		[
+			'.jpg',
+			'.jpeg',
+			'.png',
+			'.gif',
+			'.webp',
+			'.avif',
+			'.bmp',
+			'.tiff',
+			'.svg',
+			'.heic',
+			'.heif',
+		].includes(ext)
+	) {
+		return 'image';
+	}
+
+	if (
+		[
+			'.mp4',
+			'.mov',
+			'.avi',
+			'.mkv',
+			'.webm',
+			'.hevc',
+			'.wmv',
+			'.flv',
+			'.m4v',
+		].includes(ext)
+	) {
+		return 'video';
+	}
+
+	if (ext === '.pdf') {
+		return 'pdf';
+	}
+
+	return 'other';
+};
+
+const getMediaTypeFromSignature = (buffer: Buffer): PhotoItem['type'] => {
+	if (isLikelyImageBySignature(buffer)) {
+		return 'image';
+	}
+
+	if (buffer.toString('ascii', 0, 4) === '%PDF') {
+		return 'pdf';
+	}
+
+	if (buffer.length >= 12 && buffer.toString('ascii', 4, 8) === 'ftyp') {
+		return 'video';
+	}
+
+	if (
+		buffer.length >= 12 &&
+		buffer.toString('ascii', 0, 4) === 'RIFF' &&
+		buffer.toString('ascii', 8, 12) === 'WEBP'
+	) {
+		return 'image';
+	}
+
+	return 'other';
+};
+
+const getMediaTypeFromMetadata = (metadata: TusMetadata): PhotoItem['type'] => {
 	const mimeType =
 		metadata.filetype ?? metadata.mimeType ?? metadata.contentType;
 
-	if (isImageMime(mimeType)) {
-		return true;
+	if (isSupportedMime(mimeType)) {
+		return getTypeFromMime(mimeType);
 	}
 
 	const metadataName = metadata.originalName ?? metadata.filename;
+	const extType = getTypeFromExtension(metadataName);
 
-	return hasImageExtension(metadataName);
+	return extType;
 };
 
 export async function GET() {
@@ -419,9 +595,12 @@ export async function GET() {
 			metadataParsed: 0,
 			imageCandidates: 0,
 			imageByBinarySignature: 0,
+			resolvedByStoragePath: 0,
+			fallbackIncludedPairs: 0,
 		};
 
 		const photos: PhotoItem[] = [];
+		const fallbackPairs: PhotoItem[] = [];
 
 		for (const filePath of files) {
 			const extension = path.extname(filePath);
@@ -442,41 +621,65 @@ export async function GET() {
 
 			const metadataPayload = await parseJsonFile(metadataJsonPath);
 			const metadata = getMetadataFromTusJson(metadataPayload);
+			const { contentPath, usedStoragePath } = await resolveContentPath(
+				metadataPayload,
+				absoluteUploadsDir,
+				filePath,
+			);
+
+			if (usedStoragePath) {
+				diagnostics.resolvedByStoragePath += 1;
+			}
 
 			if (Object.keys(metadata).length > 0) {
 				diagnostics.metadataParsed += 1;
 			}
 
-			const isImageFromMeta = isImageFromMetadata(metadata);
-			let isImage = isImageFromMeta;
+			let mediaType = getMediaTypeFromMetadata(metadata);
+			const isImage = mediaType === 'image';
 
-			if (!isImage) {
-				const header = await readFileHeader(filePath, 32);
-				isImage = header ? isLikelyImageBySignature(header) : false;
-
-				if (isImage) {
-					diagnostics.imageByBinarySignature += 1;
+			if (mediaType === 'other') {
+				const header = await readFileHeader(contentPath, 32);
+				if (header) {
+					mediaType = getMediaTypeFromSignature(header);
+					if (mediaType === 'image') {
+						diagnostics.imageByBinarySignature += 1;
+					}
 				}
 			}
 
-			if (!isImage) {
-				continue;
+			if (mediaType !== 'other') {
+				diagnostics.mediaCandidates += 1;
 			}
 
-			diagnostics.imageCandidates += 1;
-
-			const fileStats = await stat(filePath);
+			const fileStats = await stat(contentPath);
 			const relativePath = toPosixPath(
 				path.relative(absoluteUploadsDir, filePath),
 			);
 			const displayName = metadata.originalName ?? metadata.filename;
-
-			photos.push({
+			const photoItem: PhotoItem = {
 				name: displayName || path.basename(filePath),
 				url: joinUrl(publicBaseUrl, relativePath),
 				size: fileStats.size,
 				updatedAt: fileStats.mtime.toISOString(),
-			});
+				type: mediaType,
+			};
+
+			if (mediaType === 'other') {
+				fallbackPairs.push(photoItem);
+				continue;
+			}
+
+			if (mediaType === 'image') {
+				diagnostics.imageByBinarySignature += 0;
+			}
+
+			photos.push(photoItem);
+		}
+
+		if (photos.length === 0 && fallbackPairs.length > 0) {
+			photos.push(...fallbackPairs);
+			diagnostics.fallbackIncludedPairs = fallbackPairs.length;
 		}
 
 		photos.sort(
