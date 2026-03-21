@@ -593,7 +593,7 @@ export async function GET() {
 			nonJsonCandidates: 0,
 			jsonPairsFound: 0,
 			metadataParsed: 0,
-			imageCandidates: 0,
+			mediaCandidates: 0,
 			imageByBinarySignature: 0,
 			resolvedByStoragePath: 0,
 			fallbackIncludedPairs: 0,
