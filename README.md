@@ -20,6 +20,32 @@ You can start editing the page by modifying `app/page.tsx`. The page auto-update
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
+## Private Gallery (Password Protected)
+
+This project includes a private view at `/galeria-privada` to list all image files stored on the server.
+
+Set the following variables in `.env.local`:
+
+```bash
+NEXT_PUBLIC_TUS_ENDPOINT=http://localhost:3000/upload/uploads
+
+# Password required to access /galeria-privada
+ADMIN_GALLERY_PASSWORD=change_this_password
+
+# Absolute path in the server where uploaded files are stored
+ADMIN_GALLERY_UPLOADS_DIR=C:/path/to/uploads
+
+# Public base URL to access those files from browser
+# Example: http://localhost:3000/upload/uploads
+ADMIN_GALLERY_PUBLIC_BASE_URL=http://localhost:3000/upload/uploads
+```
+
+Notes:
+
+- The password is validated only on the server.
+- Session is stored in an HTTP-only cookie.
+- Only image extensions are listed (`jpg`, `jpeg`, `png`, `gif`, `webp`, `avif`, `bmp`, `tiff`, `svg`).
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:
