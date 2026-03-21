@@ -1,4 +1,4 @@
-import { readdir, stat } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { NextResponse } from 'next/server';
 import { isAdminAuthenticated } from '@/app/lib/adminAuth';
@@ -10,17 +10,27 @@ interface PhotoItem {
 	updatedAt: string;
 }
 
-const IMAGE_EXTENSIONS = new Set([
-	'.jpg',
-	'.jpeg',
-	'.png',
-	'.gif',
-	'.webp',
-	'.avif',
-	'.bmp',
-	'.tiff',
-	'.svg',
-]);
+interface TusMetadata {
+	filename?: string;
+	originalName?: string;
+	filetype?: string;
+	mimeType?: string;
+	contentType?: string;
+}
+
+interface TusInfoLike {
+	metadata?: TusMetadata;
+	MetaData?: TusMetadata;
+	Upload?: {
+		MetaData?: TusMetadata;
+		metadata?: TusMetadata;
+	};
+	Data?: {
+		Metadata?: TusMetadata;
+		MetaData?: TusMetadata;
+		metadata?: TusMetadata;
+	};
+}
 
 const toPosixPath = (value: string): string => value.replace(/\\/g, '/');
 
@@ -55,6 +65,40 @@ const collectFiles = async (dirPath: string): Promise<string[]> => {
 	return files;
 };
 
+const isImageMime = (value?: string): boolean => {
+	if (!value) {
+		return false;
+	}
+
+	return value.toLowerCase().startsWith('image/');
+};
+
+const parseJsonFile = async (filePath: string): Promise<TusInfoLike | null> => {
+	try {
+		const raw = await readFile(filePath, 'utf8');
+		return JSON.parse(raw) as TusInfoLike;
+	} catch {
+		return null;
+	}
+};
+
+const getMetadataFromTusJson = (payload: TusInfoLike | null): TusMetadata => {
+	if (!payload) {
+		return {};
+	}
+
+	return (
+		payload.metadata ??
+		payload.MetaData ??
+		payload.Upload?.MetaData ??
+		payload.Upload?.metadata ??
+		payload.Data?.Metadata ??
+		payload.Data?.MetaData ??
+		payload.Data?.metadata ??
+		{}
+	);
+};
+
 export async function GET() {
 	const isAuthenticated = await isAdminAuthenticated();
 
@@ -77,13 +121,29 @@ export async function GET() {
 	try {
 		const absoluteUploadsDir = path.resolve(uploadsDir);
 		const files = await collectFiles(absoluteUploadsDir);
+		const fileSet = new Set(files);
 
 		const photos: PhotoItem[] = [];
 
 		for (const filePath of files) {
-			const extension = path.extname(filePath).toLowerCase();
+			const extension = path.extname(filePath);
 
-			if (!IMAGE_EXTENSIONS.has(extension)) {
+			if (extension.toLowerCase() === '.json') {
+				continue;
+			}
+
+			const metadataJsonPath = `${filePath}.json`;
+
+			if (!fileSet.has(metadataJsonPath)) {
+				continue;
+			}
+
+			const metadataPayload = await parseJsonFile(metadataJsonPath);
+			const metadata = getMetadataFromTusJson(metadataPayload);
+			const mimeType =
+				metadata.filetype ?? metadata.mimeType ?? metadata.contentType;
+
+			if (!isImageMime(mimeType)) {
 				continue;
 			}
 
@@ -91,9 +151,10 @@ export async function GET() {
 			const relativePath = toPosixPath(
 				path.relative(absoluteUploadsDir, filePath),
 			);
+			const displayName = metadata.originalName ?? metadata.filename;
 
 			photos.push({
-				name: path.basename(filePath),
+				name: displayName || path.basename(filePath),
 				url: joinUrl(publicBaseUrl, relativePath),
 				size: fileStats.size,
 				updatedAt: fileStats.mtime.toISOString(),
