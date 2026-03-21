@@ -27,6 +27,7 @@ interface TusMetadata {
 }
 
 interface TusInfoLike {
+	'Upload-Metadata'?: string | TusMetadata;
 	Metadata?: TusMetadata;
 	metadata?: TusMetadata;
 	MetaData?: TusMetadata;
@@ -41,6 +42,20 @@ interface TusInfoLike {
 		metadata?: TusMetadata;
 	};
 }
+
+const IMAGE_EXTENSIONS = new Set([
+	'.jpg',
+	'.jpeg',
+	'.png',
+	'.gif',
+	'.webp',
+	'.avif',
+	'.bmp',
+	'.tiff',
+	'.svg',
+	'.heic',
+	'.heif',
+]);
 
 const toPosixPath = (value: string): string => value.replace(/\\/g, '/');
 
@@ -80,7 +95,19 @@ const isImageMime = (value?: string): boolean => {
 		return false;
 	}
 
-	return value.toLowerCase().startsWith('image/');
+	const normalized = value.trim().toLowerCase();
+
+	return normalized.startsWith('image/');
+};
+
+const hasImageExtension = (filename?: string): boolean => {
+	if (!filename) {
+		return false;
+	}
+
+	const extension = path.extname(filename).toLowerCase();
+
+	return IMAGE_EXTENSIONS.has(extension);
 };
 
 const parseJsonFile = async (filePath: string): Promise<TusInfoLike | null> => {
@@ -132,6 +159,53 @@ const normalizeMetadata = (metadata: TusMetadata): TusMetadata => {
 	};
 };
 
+const parseMetadataHeaderString = (value: string): TusMetadata => {
+	const parsed: TusMetadata = {};
+	const entries = value
+		.split(',')
+		.map(part => part.trim())
+		.filter(Boolean);
+
+	for (const entry of entries) {
+		const separatorIndex = entry.indexOf(' ');
+
+		if (separatorIndex <= 0) {
+			continue;
+		}
+
+		const key = entry.slice(0, separatorIndex).trim();
+		const rawValue = entry.slice(separatorIndex + 1).trim();
+
+		if (!key || !rawValue) {
+			continue;
+		}
+
+		const decodedValue = maybeDecodeBase64(rawValue) ?? rawValue;
+
+		if (key === 'filename') {
+			parsed.filename = decodedValue;
+		}
+
+		if (key === 'originalName') {
+			parsed.originalName = decodedValue;
+		}
+
+		if (key === 'filetype') {
+			parsed.filetype = decodedValue;
+		}
+
+		if (key === 'mimeType') {
+			parsed.mimeType = decodedValue;
+		}
+
+		if (key === 'contentType') {
+			parsed.contentType = decodedValue;
+		}
+	}
+
+	return parsed;
+};
+
 const isObjectRecord = (value: unknown): value is Record<string, unknown> => {
 	return typeof value === 'object' && value !== null;
 };
@@ -155,6 +229,14 @@ const findMetadataInObject = (input: unknown): TusMetadata | null => {
 		if (isObjectRecord(candidate)) {
 			return candidate as TusMetadata;
 		}
+
+		if (typeof candidate === 'string' && key === 'Upload-Metadata') {
+			const parsedMetadata = parseMetadataHeaderString(candidate);
+
+			if (Object.keys(parsedMetadata).length > 0) {
+				return parsedMetadata;
+			}
+		}
 	}
 
 	for (const value of Object.values(current)) {
@@ -174,6 +256,9 @@ const getMetadataFromTusJson = (payload: TusInfoLike | null): TusMetadata => {
 	}
 
 	const directMetadata =
+		(typeof payload['Upload-Metadata'] === 'string'
+			? parseMetadataHeaderString(payload['Upload-Metadata'])
+			: payload['Upload-Metadata']) ??
 		payload.Metadata ??
 		payload.metadata ??
 		payload.MetaData ??
@@ -195,6 +280,19 @@ const getMetadataFromTusJson = (payload: TusInfoLike | null): TusMetadata => {
 	}
 
 	return normalizeMetadata(discoveredMetadata);
+};
+
+const isImageFromMetadata = (metadata: TusMetadata): boolean => {
+	const mimeType =
+		metadata.filetype ?? metadata.mimeType ?? metadata.contentType;
+
+	if (isImageMime(mimeType)) {
+		return true;
+	}
+
+	const metadataName = metadata.originalName ?? metadata.filename;
+
+	return hasImageExtension(metadataName);
 };
 
 export async function GET() {
@@ -254,10 +352,7 @@ export async function GET() {
 				diagnostics.metadataParsed += 1;
 			}
 
-			const mimeType =
-				metadata.filetype ?? metadata.mimeType ?? metadata.contentType;
-
-			if (!isImageMime(mimeType)) {
+			if (!isImageFromMetadata(metadata)) {
 				continue;
 			}
 
