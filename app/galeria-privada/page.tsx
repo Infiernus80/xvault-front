@@ -9,6 +9,14 @@ interface PhotoItem {
 	updatedAt: string;
 }
 
+interface GalleryDiagnostics {
+	totalFilesScanned: number;
+	nonJsonCandidates: number;
+	jsonPairsFound: number;
+	metadataParsed: number;
+	imageCandidates: number;
+}
+
 const formatBytes = (bytes: number): string => {
 	if (bytes === 0) {
 		return '0 B';
@@ -28,6 +36,9 @@ export default function PrivateGalleryPage() {
 	const [isSubmitting, setIsSubmitting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [isAuthenticated, setIsAuthenticated] = useState(false);
+	const [diagnostics, setDiagnostics] = useState<GalleryDiagnostics | null>(
+		null,
+	);
 
 	const photosCountText = useMemo(() => {
 		return `${photos.length} foto${photos.length === 1 ? '' : 's'}`;
@@ -51,6 +62,7 @@ export default function PrivateGalleryPage() {
 
 			const payload = (await response.json()) as {
 				photos?: PhotoItem[];
+				diagnostics?: GalleryDiagnostics;
 				error?: string;
 			};
 
@@ -62,6 +74,7 @@ export default function PrivateGalleryPage() {
 
 			setIsAuthenticated(true);
 			setPhotos(payload.photos ?? []);
+			setDiagnostics(payload.diagnostics ?? null);
 		} catch (caughtError) {
 			const message =
 				caughtError instanceof Error
@@ -120,6 +133,7 @@ export default function PrivateGalleryPage() {
 				method: 'DELETE',
 			});
 			setPhotos([]);
+			setDiagnostics(null);
 			setIsAuthenticated(false);
 		} finally {
 			setIsSubmitting(false);
@@ -222,6 +236,19 @@ export default function PrivateGalleryPage() {
 					<p className='mb-6 rounded-xl border border-red-400/40 bg-red-500/10 px-4 py-3 text-sm text-red-300'>
 						{error}
 					</p>
+				) : null}
+
+				{diagnostics ? (
+					<div className='mb-6 rounded-xl border border-slate-700 bg-slate-900/60 px-4 py-3'>
+						<p className='text-xs text-slate-300'>
+							Diagnostico: escaneados{' '}
+							{diagnostics.totalFilesScanned}, candidatos{' '}
+							{diagnostics.nonJsonCandidates}, pares json{' '}
+							{diagnostics.jsonPairsFound}, metadata valida{' '}
+							{diagnostics.metadataParsed}, imagenes detectadas{' '}
+							{diagnostics.imageCandidates}.
+						</p>
+					</div>
 				) : null}
 
 				{photos.length === 0 ? (

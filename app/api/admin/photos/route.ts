@@ -10,6 +10,14 @@ interface PhotoItem {
 	updatedAt: string;
 }
 
+interface GalleryDiagnostics {
+	totalFilesScanned: number;
+	nonJsonCandidates: number;
+	jsonPairsFound: number;
+	metadataParsed: number;
+	imageCandidates: number;
+}
+
 interface TusMetadata {
 	filename?: string;
 	originalName?: string;
@@ -19,11 +27,13 @@ interface TusMetadata {
 }
 
 interface TusInfoLike {
+	Metadata?: TusMetadata;
 	metadata?: TusMetadata;
 	MetaData?: TusMetadata;
 	Upload?: {
 		MetaData?: TusMetadata;
 		metadata?: TusMetadata;
+		Metadata?: TusMetadata;
 	};
 	Data?: {
 		Metadata?: TusMetadata;
@@ -82,21 +92,109 @@ const parseJsonFile = async (filePath: string): Promise<TusInfoLike | null> => {
 	}
 };
 
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+const maybeDecodeBase64 = (value?: string): string | undefined => {
+	if (!value) {
+		return undefined;
+	}
+
+	const trimmed = value.trim();
+
+	if (trimmed.length === 0) {
+		return undefined;
+	}
+
+	if (trimmed.length % 4 !== 0 || !BASE64_PATTERN.test(trimmed)) {
+		return trimmed;
+	}
+
+	try {
+		const decoded = Buffer.from(trimmed, 'base64').toString('utf8');
+
+		if (!decoded || /\uFFFD/.test(decoded)) {
+			return trimmed;
+		}
+
+		return decoded;
+	} catch {
+		return trimmed;
+	}
+};
+
+const normalizeMetadata = (metadata: TusMetadata): TusMetadata => {
+	return {
+		filename: maybeDecodeBase64(metadata.filename),
+		originalName: maybeDecodeBase64(metadata.originalName),
+		filetype: maybeDecodeBase64(metadata.filetype),
+		mimeType: maybeDecodeBase64(metadata.mimeType),
+		contentType: maybeDecodeBase64(metadata.contentType),
+	};
+};
+
+const isObjectRecord = (value: unknown): value is Record<string, unknown> => {
+	return typeof value === 'object' && value !== null;
+};
+
+const findMetadataInObject = (input: unknown): TusMetadata | null => {
+	if (!isObjectRecord(input)) {
+		return null;
+	}
+
+	const current = input as Record<string, unknown>;
+	const metadataKeys = [
+		'metadata',
+		'MetaData',
+		'Metadata',
+		'Upload-Metadata',
+	];
+
+	for (const key of metadataKeys) {
+		const candidate = current[key];
+
+		if (isObjectRecord(candidate)) {
+			return candidate as TusMetadata;
+		}
+	}
+
+	for (const value of Object.values(current)) {
+		const nested = findMetadataInObject(value);
+
+		if (nested) {
+			return nested;
+		}
+	}
+
+	return null;
+};
+
 const getMetadataFromTusJson = (payload: TusInfoLike | null): TusMetadata => {
 	if (!payload) {
 		return {};
 	}
 
-	return (
+	const directMetadata =
+		payload.Metadata ??
 		payload.metadata ??
 		payload.MetaData ??
+		payload.Upload?.Metadata ??
 		payload.Upload?.MetaData ??
 		payload.Upload?.metadata ??
 		payload.Data?.Metadata ??
 		payload.Data?.MetaData ??
-		payload.Data?.metadata ??
-		{}
-	);
+		payload.Data?.metadata;
+
+	if (directMetadata) {
+		return normalizeMetadata(directMetadata);
+	}
+
+	const discoveredMetadata = findMetadataInObject(payload);
+
+	if (!discoveredMetadata) {
+		return {};
+	}
+
+	return normalizeMetadata(discoveredMetadata);
 };
 
 export async function GET() {
@@ -122,6 +220,13 @@ export async function GET() {
 		const absoluteUploadsDir = path.resolve(uploadsDir);
 		const files = await collectFiles(absoluteUploadsDir);
 		const fileSet = new Set(files);
+		const diagnostics: GalleryDiagnostics = {
+			totalFilesScanned: files.length,
+			nonJsonCandidates: 0,
+			jsonPairsFound: 0,
+			metadataParsed: 0,
+			imageCandidates: 0,
+		};
 
 		const photos: PhotoItem[] = [];
 
@@ -132,20 +237,31 @@ export async function GET() {
 				continue;
 			}
 
+			diagnostics.nonJsonCandidates += 1;
+
 			const metadataJsonPath = `${filePath}.json`;
 
 			if (!fileSet.has(metadataJsonPath)) {
 				continue;
 			}
 
+			diagnostics.jsonPairsFound += 1;
+
 			const metadataPayload = await parseJsonFile(metadataJsonPath);
 			const metadata = getMetadataFromTusJson(metadataPayload);
+
+			if (Object.keys(metadata).length > 0) {
+				diagnostics.metadataParsed += 1;
+			}
+
 			const mimeType =
 				metadata.filetype ?? metadata.mimeType ?? metadata.contentType;
 
 			if (!isImageMime(mimeType)) {
 				continue;
 			}
+
+			diagnostics.imageCandidates += 1;
 
 			const fileStats = await stat(filePath);
 			const relativePath = toPosixPath(
@@ -167,11 +283,17 @@ export async function GET() {
 				new Date(a.updatedAt).getTime(),
 		);
 
-		return NextResponse.json({ photos });
+		return NextResponse.json({ photos, diagnostics });
 	} catch (error) {
 		console.error('Error listando fotos del servidor:', error);
 		return NextResponse.json(
-			{ error: 'No se pudieron cargar las fotos del servidor.' },
+			{
+				error: 'No se pudieron cargar las fotos del servidor.',
+				detail:
+					error instanceof Error
+						? error.message
+						: 'Error desconocido.',
+			},
 			{ status: 500 },
 		);
 	}
