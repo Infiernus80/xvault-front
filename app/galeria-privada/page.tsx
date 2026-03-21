@@ -15,6 +15,7 @@ interface GalleryDiagnostics {
 	jsonPairsFound: number;
 	metadataParsed: number;
 	imageCandidates: number;
+	imageByBinarySignature?: number;
 }
 
 const formatBytes = (bytes: number): string => {
@@ -246,7 +247,8 @@ export default function PrivateGalleryPage() {
 							{diagnostics.nonJsonCandidates}, pares json{' '}
 							{diagnostics.jsonPairsFound}, metadata valida{' '}
 							{diagnostics.metadataParsed}, imagenes detectadas{' '}
-							{diagnostics.imageCandidates}.
+							{diagnostics.imageCandidates}, por firma binaria{' '}
+							{diagnostics.imageByBinarySignature ?? 0}.
 						</p>
 					</div>
 				) : null}

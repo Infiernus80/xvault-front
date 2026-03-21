@@ -1,4 +1,4 @@
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { open, readFile, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { NextResponse } from 'next/server';
 import { isAdminAuthenticated } from '@/app/lib/adminAuth';
@@ -16,6 +16,7 @@ interface GalleryDiagnostics {
 	jsonPairsFound: number;
 	metadataParsed: number;
 	imageCandidates: number;
+	imageByBinarySignature: number;
 }
 
 interface TusMetadata {
@@ -108,6 +109,99 @@ const hasImageExtension = (filename?: string): boolean => {
 	const extension = path.extname(filename).toLowerCase();
 
 	return IMAGE_EXTENSIONS.has(extension);
+};
+
+const startsWithBytes = (buffer: Buffer, bytes: number[]): boolean => {
+	if (buffer.length < bytes.length) {
+		return false;
+	}
+
+	for (let index = 0; index < bytes.length; index += 1) {
+		if (buffer[index] !== bytes[index]) {
+			return false;
+		}
+	}
+
+	return true;
+};
+
+const isLikelyImageBySignature = (buffer: Buffer): boolean => {
+	if (startsWithBytes(buffer, [0xff, 0xd8, 0xff])) {
+		return true;
+	}
+
+	if (
+		startsWithBytes(buffer, [
+			0x89,
+			0x50,
+			0x4e,
+			0x47,
+			0x0d,
+			0x0a,
+			0x1a,
+			0x0a,
+		])
+	) {
+		return true;
+	}
+
+	if (startsWithBytes(buffer, [0x47, 0x49, 0x46, 0x38])) {
+		return true;
+	}
+
+	if (startsWithBytes(buffer, [0x42, 0x4d])) {
+		return true;
+	}
+
+	if (
+		startsWithBytes(buffer, [0x49, 0x49, 0x2a, 0x00]) ||
+		startsWithBytes(buffer, [0x4d, 0x4d, 0x00, 0x2a])
+	) {
+		return true;
+	}
+
+	if (
+		buffer.length >= 12 &&
+		buffer.toString('ascii', 0, 4) === 'RIFF' &&
+		buffer.toString('ascii', 8, 12) === 'WEBP'
+	) {
+		return true;
+	}
+
+	if (buffer.length >= 12 && buffer.toString('ascii', 4, 8) === 'ftyp') {
+		const brand = buffer.toString('ascii', 8, 12).toLowerCase();
+
+		if (['avif', 'heic', 'heix', 'hevc', 'hevx', 'mif1'].includes(brand)) {
+			return true;
+		}
+	}
+
+	return false;
+};
+
+const readFileHeader = async (
+	filePath: string,
+	bytesToRead: number,
+): Promise<Buffer | null> => {
+	let fileHandle: Awaited<ReturnType<typeof open>> | undefined;
+
+	try {
+		fileHandle = await open(filePath, 'r');
+		const buffer = Buffer.alloc(bytesToRead);
+		const { bytesRead } = await fileHandle.read(buffer, 0, bytesToRead, 0);
+
+		if (bytesRead <= 0) {
+			return null;
+		}
+
+		return buffer.subarray(0, bytesRead);
+	} catch {
+		return null;
+	} finally {
+		if (fileHandle) {
+			await fileHandle.close();
+		}
+	}
 };
 
 const parseJsonFile = async (filePath: string): Promise<TusInfoLike | null> => {
@@ -324,6 +418,7 @@ export async function GET() {
 			jsonPairsFound: 0,
 			metadataParsed: 0,
 			imageCandidates: 0,
+			imageByBinarySignature: 0,
 		};
 
 		const photos: PhotoItem[] = [];
@@ -352,7 +447,19 @@ export async function GET() {
 				diagnostics.metadataParsed += 1;
 			}
 
-			if (!isImageFromMetadata(metadata)) {
+			const isImageFromMeta = isImageFromMetadata(metadata);
+			let isImage = isImageFromMeta;
+
+			if (!isImage) {
+				const header = await readFileHeader(filePath, 32);
+				isImage = header ? isLikelyImageBySignature(header) : false;
+
+				if (isImage) {
+					diagnostics.imageByBinarySignature += 1;
+				}
+			}
+
+			if (!isImage) {
 				continue;
 			}
 
